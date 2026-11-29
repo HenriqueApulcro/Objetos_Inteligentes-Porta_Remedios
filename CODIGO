@@ -1,0 +1,82 @@
+# Documentação do código — `porta_remedios.ino`
+
+Linguagem C++ (framework Arduino para ESP32). Bibliotecas: `WiFi`, `PubSubClient`, `Wire`, `RTClib`,
+`Adafruit PWM Servo Driver Library`, `time.h`.
+
+## Visão geral
+
+O `loop()` é **não bloqueante**: a cada ciclo (≈ 50 ms) mantém Wi-Fi/MQTT, lê o RTC, avança a máquina de estados
+de cada compartimento e atualiza o buzzer. Nenhum compartimento trava o programa durante a janela de tolerância.
+
+### Máquina de estados (por compartimento)
+
+```
+AGUARDANDO --(hora:minuto == horário da dose, uma vez por minuto)--> ALERTA
+ALERTA --(dose retirada)------------------------> AGUARDANDO + publica "tomada"
+ALERTA --(tempo >= JANELA_MS)-------------------> AGUARDANDO + publica "perdida"
+```
+
+### Pseudocódigo
+
+```
+setup:
+  configura pinos; fecha todos os servos
+  conecta Wi-Fi; ajusta RTC por NTP; configura MQTT (callback, keepalive)
+loop:
+  mantemConexoes()            // reconecta sem travar; reenvia fila
+  se Serial tem 'a' ou 's': executa medição
+  agora = RTC
+  para cada compartimento i:
+     se AGUARDANDO e horário bate e ainda não disparou neste minuto: iniciarAlerta(i)
+     se ALERTA:
+        se doseRetirada(i): finalizarAlerta(i, tomada)
+        senão se passou a janela: finalizarAlerta(i, perdida)
+  atualizaBuzzer()
+```
+
+## Constantes configuráveis
+
+| Constante | Função |
+|---|---|
+| `SIMULACAO_WOKWI` | `true`: botão (LOW = retirada). `false`: reed real (HIGH = retirada) |
+| `WIFI_SSID`, `WIFI_PASS` | Rede Wi-Fi (no Wokwi: `Wokwi-GUEST`, sem senha) |
+| `MQTT_SERVER`, `MQTT_PORT` | Broker MQTT (`broker.hivemq.com`, 1883) |
+| `TOPIC_*` | Tópicos MQTT (trocar `grupo1` por nome único) |
+| `REED_PINS`, `LED_PINS`, `BUZZER_PIN` | Pinagem |
+| `SERVO_ABERTO`, `SERVO_FECHADO` | Posições do servo em ticks do PCA9685 (50 Hz, 4096 ticks/20 ms; ≈ 4,9 µs por tick) |
+| `MODO_TESTE` | `true`: doses 1 e 2 recalculadas a partir da hora do RTC (+2 e +4 min) e janela de 1 min |
+| `janelaMs` | Tolerância para retirar a dose (30 min; 1 min em `MODO_TESTE`) |
+| `horarios[N][2]` | Horário {hora, minuto} de cada compartimento |
+
+## Funções
+
+| Função | Descrição |
+|---|---|
+| `doseRetirada(i)` | Lê o sensor do compartimento `i` e aplica a polaridade conforme `SIMULACAO_WOKWI` |
+| `extrairInt(s, chave)` / `extrairTxt(s, chave)` | Extraem campos simples de mensagens JSON sem biblioteca adicional |
+| `enviarEvento(comp, evento)` | Monta o JSON com horário do RTC e publica em `TOPIC_EVENTO`; se offline, guarda na fila |
+| `esvaziarFila()` | Reenvia eventos guardados quando o MQTT volta |
+| `executarComando(comp, acao)` | Executa abrir/fechar, LED on/off e buzzer on/off; registra o instante da ação (`tAcao`) |
+| `callbackMQTT(topic, payload, len)` | Trata mensagens recebidas: comandos (executa e publica ACK) e eco usado na medição de sensores |
+| `mantemConexoes()` | Reconecta Wi-Fi e MQTT sem bloquear; define Last Will (`offline`) e assina `comando` e `evento` |
+| `sincronizarRelogio()` | Ajusta o DS3231 por NTP (UTC−3); sem internet, usa a hora de compilação se o RTC perdeu energia |
+| `iniciarAlerta(i)` | Abre o servo, acende o LED e passa para `ALERTA` |
+| `finalizarAlerta(i, tomada)` | Fecha o servo, apaga o LED e publica `tomada` ou `perdida` |
+| `atualizaBuzzer()` | Bipes intermitentes (500 ms) enquanto houver alerta; não atua se o buzzer foi ligado por comando |
+| `registrarMedicao(n, nome, ms)` | Imprime a linha `MEDICAO,n,item,ms` no Serial e publica em `TOPIC_MEDICAO` |
+| `medirAtuador(...)` / `medirAtuadores()` | 4 medições por atuador (servo, LED, buzzer) do compartimento 1 |
+| `medirSensores()` | 4 medições do sensor: pressionar o botão/reed e medir até a mensagem voltar do broker |
+
+## Decisões de projeto
+
+- **Disparo por hora e minuto**, com marcador `ultimoDisparo[i]`: evita perder a dose por comparar o segundo exato.
+- **Last Will:** o broker publica `offline` se o ESP32 cair; ao conectar, o dispositivo publica `online` (mensagem retida).
+- **Fila de eventos** (20): evita perder `tomada`/`perdida` durante quedas de rede.
+- **Identificador de cliente MQTT** derivado do endereço MAC, para não colidir no broker público.
+- **GPIO 12** não é usado para LED, por ser pino de inicialização (*strapping*) do ESP32.
+
+## Limitações
+
+- Durante `medirAtuadores()` e `medirSensores()`, o alerta de doses fica suspenso (rotinas bloqueantes de teste).
+- Horários e janela de tolerância são fixos no código.
+- Comandos remotos agem diretamente nos atuadores, sem verificar o estado da dose.
