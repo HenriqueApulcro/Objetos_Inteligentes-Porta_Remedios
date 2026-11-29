@@ -1,0 +1,330 @@
+/*
+ * Porta-Remédios Inteligente - firmware ESP32
+ * Disciplina: Objetos Inteligentes Conectados - Universidade Presbiteriana Mackenzie
+ *
+ * Funções: dispara alertas nos horários das doses (LED + buzzer + servo), detecta a
+ * retirada da dose (sensor reed), publica eventos via MQTT e aceita comandos remotos.
+ * Modo de medição (Serial Monitor): 'a' = latência dos atuadores, 's' = latência dos sensores.
+ */
+#include <WiFi.h>
+#include <PubSubClient.h>
+#include <Wire.h>
+#include <RTClib.h>
+#include <Adafruit_PWMServoDriver.h>
+#include <time.h>
+
+// ===================== CONFIGURAÇÕES =====================
+#define SIMULACAO_WOKWI true   // true: botão (LOW = dose retirada) | false: reed real com ímã na tampa (HIGH = retirada)
+#define MODO_TESTE      true   // true: dose 1 dispara 2 min e dose 2 dispara 4 min após ligar; janela de 1 min (demonstração/vídeo)
+                               // false: usa os horários da tabela e janela de 30 min
+
+const char* WIFI_SSID   = "Wokwi-GUEST";
+const char* WIFI_PASS   = "";
+const char* MQTT_SERVER = "broker.hivemq.com";   // broker público: não envie dados pessoais
+const int   MQTT_PORT   = 1883;
+
+// Troque "grupo1" por um nome único do grupo (o broker é público)
+const char* TOPIC_EVENTO  = "portaremedios/grupo1/evento";   // publica: tomada / perdida / teste_sensor
+const char* TOPIC_STATUS  = "portaremedios/grupo1/status";   // publica: online / offline (Last Will)
+const char* TOPIC_COMANDO = "portaremedios/grupo1/comando";  // assina: comandos remotos
+const char* TOPIC_ACK     = "portaremedios/grupo1/ack";      // publica: confirmação do comando
+const char* TOPIC_MEDICAO = "portaremedios/grupo1/medicao";  // publica: resultados das medições
+
+const int N = 7;                                   // número de compartimentos
+const int REED_PINS[N] = {4, 16, 17, 18, 19, 23, 25};
+const int LED_PINS[N]  = {13, 5, 14, 27, 26, 33, 32};
+const int BUZZER_PIN   = 15;
+
+const int SERVO_ABERTO  = 300;   // ticks do PCA9685 (50 Hz, 12 bits) ~1,46 ms
+const int SERVO_FECHADO = 150;   // ~0,73 ms
+
+unsigned long janelaMs = MODO_TESTE ? 60UL * 1000UL : 30UL * 60UL * 1000UL;  // tolerância para retirar a dose
+const unsigned long BEEP_MS   = 500;
+
+// Horários das doses {hora, minuto}. Em MODO_TESTE, as doses 1 e 2 são recalculadas a partir da hora do RTC.
+int horarios[N][2] = { {8,0}, {12,0}, {16,0}, {20,0}, {9,0}, {13,0}, {17,0} };
+
+// ===================== OBJETOS E ESTADO =====================
+RTC_DS3231 rtc;
+Adafruit_PWMServoDriver pwm = Adafruit_PWMServoDriver(0x40);
+WiFiClient espClient;
+PubSubClient client(espClient);
+
+enum Estado { AGUARDANDO, ALERTA };
+Estado estado[N];
+unsigned long inicioAlerta[N];
+uint32_t ultimoDisparo[N];
+
+String fila[20];                 // eventos guardados enquanto não há conexão
+int filaN = 0;
+unsigned long ultimaTentativaMQTT = 0;
+unsigned long ultimaTentativaWiFi = 0;
+
+bool buzzerManual = false;       // true quando o buzzer foi ligado por comando remoto
+
+// variáveis das medições
+bool acaoExecutada = false;  unsigned long tAcao = 0;
+bool ecoRecebido   = false;  unsigned long tEco  = 0;
+String ultimoPayloadTeste = "";
+
+// ===================== UTILIDADES =====================
+bool doseRetirada(int i) {
+  bool nivel = digitalRead(REED_PINS[i]);
+  return SIMULACAO_WOKWI ? (nivel == LOW) : (nivel == HIGH);
+}
+
+int extrairInt(const String& s, const char* chave) {
+  int p = s.indexOf(String("\"") + chave + "\":");
+  if (p < 0) return -1;
+  return s.substring(p + strlen(chave) + 3).toInt();
+}
+
+String extrairTxt(const String& s, const char* chave) {
+  int p = s.indexOf(String("\"") + chave + "\":\"");
+  if (p < 0) return "";
+  p += strlen(chave) + 4;
+  int q = s.indexOf('"', p);
+  return (q < 0) ? "" : s.substring(p, q);
+}
+
+void enviarEvento(int comp, const char* evento) {
+  String payload = "{\"comp\":" + String(comp) + ",\"evento\":\"" + evento +
+                   "\",\"ts\":\"" + rtc.now().timestamp() + "\"}";
+  Serial.println(payload);
+  if (client.connected() && client.publish(TOPIC_EVENTO, payload.c_str())) return;
+  if (filaN < 20) fila[filaN++] = payload;     // reenvia quando reconectar
+}
+
+void esvaziarFila() {
+  int k = 0;
+  while (k < filaN && client.publish(TOPIC_EVENTO, fila[k].c_str())) k++;
+  if (k > 0) {
+    for (int j = k; j < filaN; j++) fila[j - k] = fila[j];
+    filaN -= k;
+  }
+}
+
+// ===================== COMANDOS REMOTOS (MQTT) =====================
+// Formato: {"comp":1,"acao":"abrir"}  | ações: abrir, fechar, led_on, led_off, buzzer_on, buzzer_off
+bool executarComando(int comp, const String& acao) {
+  int i = comp - 1;
+  bool valido = (i >= 0 && i < N);
+  bool ok = true;
+  if      (acao == "abrir"      && valido) pwm.setPWM(i, 0, SERVO_ABERTO);
+  else if (acao == "fechar"     && valido) pwm.setPWM(i, 0, SERVO_FECHADO);
+  else if (acao == "led_on"     && valido) digitalWrite(LED_PINS[i], HIGH);
+  else if (acao == "led_off"    && valido) digitalWrite(LED_PINS[i], LOW);
+  else if (acao == "buzzer_on")  { buzzerManual = true;  digitalWrite(BUZZER_PIN, HIGH); }
+  else if (acao == "buzzer_off") { buzzerManual = false; digitalWrite(BUZZER_PIN, LOW);  }
+  else ok = false;
+  tAcao = micros();          // instante em que a ação foi executada
+  acaoExecutada = ok;
+  return ok;
+}
+
+void callbackMQTT(char* topic, byte* payload, unsigned int len) {
+  String msg; msg.reserve(len);
+  for (unsigned int k = 0; k < len; k++) msg += (char)payload[k];
+  String t = String(topic);
+
+  if (t == TOPIC_COMANDO) {
+    int comp = extrairInt(msg, "comp");
+    String acao = extrairTxt(msg, "acao");
+    bool ok = executarComando(comp, acao);
+    String ack = "{\"comp\":" + String(comp) + ",\"acao\":\"" + acao + "\",\"ok\":" + (ok ? "true" : "false") + "}";
+    client.publish(TOPIC_ACK, ack.c_str());
+    Serial.println("Comando recebido: " + msg);
+  } else if (t == TOPIC_EVENTO && ultimoPayloadTeste.length() > 0 && msg == ultimoPayloadTeste) {
+    tEco = micros();         // a própria mensagem voltou do broker
+    ecoRecebido = true;
+  }
+}
+
+// ===================== CONEXÕES =====================
+void mantemConexoes() {
+  if (WiFi.status() != WL_CONNECTED) {
+    if (millis() - ultimaTentativaWiFi > 10000) { ultimaTentativaWiFi = millis(); WiFi.reconnect(); }
+    return;
+  }
+  if (client.connected()) { client.loop(); esvaziarFila(); return; }
+  if (millis() - ultimaTentativaMQTT < 5000) return;
+  ultimaTentativaMQTT = millis();
+  String id = "PortaRemedios-" + WiFi.macAddress();
+  if (client.connect(id.c_str(), nullptr, nullptr, TOPIC_STATUS, 1, true, "offline")) {   // Last Will
+    client.publish(TOPIC_STATUS, "online", true);
+    client.subscribe(TOPIC_COMANDO, 1);
+    client.subscribe(TOPIC_EVENTO, 0);     // necessário para a medição por eco
+    Serial.println("MQTT conectado");
+  }
+}
+
+void sincronizarRelogio() {
+  configTime(-3 * 3600, 0, "pool.ntp.org", "time.nist.gov");   // Brasília (UTC-3)
+  struct tm t;
+  if (getLocalTime(&t, 10000)) {
+    rtc.adjust(DateTime(t.tm_year + 1900, t.tm_mon + 1, t.tm_mday, t.tm_hour, t.tm_min, t.tm_sec));
+    Serial.println("RTC ajustado por NTP");
+  } else if (rtc.lostPower()) {
+    rtc.adjust(DateTime(F(__DATE__), F(__TIME__)));
+    Serial.println("Sem NTP: RTC ajustado pela hora da compilação");
+  }
+}
+
+// ===================== ALERTAS DE DOSE =====================
+void iniciarAlerta(int i) {
+  estado[i] = ALERTA;
+  inicioAlerta[i] = millis();
+  digitalWrite(LED_PINS[i], HIGH);
+  pwm.setPWM(i, 0, SERVO_ABERTO);
+  Serial.printf("Dose %d: alerta iniciado\n", i + 1);
+}
+
+void finalizarAlerta(int i, bool tomada) {
+  estado[i] = AGUARDANDO;
+  digitalWrite(LED_PINS[i], LOW);
+  pwm.setPWM(i, 0, SERVO_FECHADO);
+  enviarEvento(i + 1, tomada ? "tomada" : "perdida");
+}
+
+void atualizaBuzzer() {
+  if (buzzerManual) return;
+  bool algum = false;
+  for (int i = 0; i < N; i++) if (estado[i] == ALERTA) algum = true;
+  if (!algum) { digitalWrite(BUZZER_PIN, LOW); return; }
+  digitalWrite(BUZZER_PIN, ((millis() / BEEP_MS) % 2) ? HIGH : LOW);   // bipes intermitentes
+}
+
+// ===================== MEDIÇÕES (Serial: 'a' e 's') =====================
+void registrarMedicao(int n, const String& nome, float ms) {
+  Serial.printf("MEDICAO,%d,%s,%.1f\n", n, nome.c_str(), ms);
+  String p = "{\"n\":" + String(n) + ",\"item\":\"" + nome + "\",\"ms\":" + String(ms, 1) + "}";
+  client.publish(TOPIC_MEDICAO, p.c_str());
+}
+
+// Latência = instante do envio do comando (publish) até a execução da ação no atuador,
+// passando pelo broker (ida e volta pela rede) e pelo callback.
+void medirAtuador(const char* nome, const char* acaoOn, const char* acaoOff, int comp, int repeticoes) {
+  for (int r = 1; r <= repeticoes; r++) {
+    acaoExecutada = false;
+    String cmd = "{\"comp\":" + String(comp) + ",\"acao\":\"" + acaoOn + "\",\"id\":" + String(r) + "}";
+    unsigned long t0 = micros();
+    client.publish(TOPIC_COMANDO, cmd.c_str());
+    unsigned long limite = millis() + 5000;
+    while (!acaoExecutada && millis() < limite) client.loop();
+    if (acaoExecutada) registrarMedicao(r, nome, (tAcao - t0) / 1000.0);
+    else Serial.printf("MEDICAO,%d,%s,TIMEOUT\n", r, nome);
+    delay(1000);                       // deixa a ação visível
+    executarComando(comp, acaoOff);    // volta ao estado inicial (não medido)
+    delay(500);
+  }
+}
+
+void medirAtuadores() {
+  if (!client.connected()) { Serial.println("Sem conexão MQTT."); return; }
+  Serial.println("MEDICAO,n,item,tempo_ms");
+  medirAtuador("servo_C1",  "abrir",     "fechar",     1, 4);
+  medirAtuador("led_C1",    "led_on",    "led_off",    1, 4);
+  medirAtuador("buzzer",    "buzzer_on", "buzzer_off", 1, 4);
+  Serial.println("Medição de atuadores concluída.");
+}
+
+// Latência = detecção do sensor (borda) até a mensagem voltar do broker (publish + entrega).
+void medirSensores() {
+  if (!client.connected()) { Serial.println("Sem conexão MQTT."); return; }
+  Serial.println("Pressione 4 vezes o botão/reed de qualquer compartimento (limite de 2 min).");
+  Serial.println("MEDICAO,n,item,tempo_ms");
+  bool anterior[N];
+  for (int i = 0; i < N; i++) anterior[i] = doseRetirada(i);
+  int feitas = 0;
+  unsigned long limite = millis() + 120000;
+  while (feitas < 4 && millis() < limite) {
+    client.loop();
+    for (int i = 0; i < N; i++) {
+      bool atual = doseRetirada(i);
+      if (atual && !anterior[i]) {
+        unsigned long t0 = micros();                      // instante da detecção
+        String p = "{\"comp\":" + String(i + 1) + ",\"evento\":\"teste_sensor\",\"n\":" + String(feitas + 1) + "}";
+        ultimoPayloadTeste = p;
+        ecoRecebido = false;
+        client.publish(TOPIC_EVENTO, p.c_str());
+        unsigned long lim2 = millis() + 5000;
+        while (!ecoRecebido && millis() < lim2) client.loop();
+        if (ecoRecebido) { feitas++; registrarMedicao(feitas, "reed_C" + String(i + 1), (tEco - t0) / 1000.0); }
+        else Serial.println("MEDICAO,TIMEOUT");
+        ultimoPayloadTeste = "";
+        delay(200);
+      }
+      anterior[i] = atual;
+    }
+    delay(5);
+  }
+  Serial.println("Medição de sensores concluída.");
+}
+
+// ===================== SETUP E LOOP =====================
+void setup() {
+  Serial.begin(115200);
+  for (int i = 0; i < N; i++) {
+    pinMode(REED_PINS[i], INPUT_PULLUP);
+    pinMode(LED_PINS[i], OUTPUT);
+    digitalWrite(LED_PINS[i], LOW);
+    estado[i] = AGUARDANDO;
+    ultimoDisparo[i] = 0;
+  }
+  pinMode(BUZZER_PIN, OUTPUT);
+  digitalWrite(BUZZER_PIN, LOW);
+
+  Wire.begin(21, 22);
+  if (!rtc.begin()) Serial.println("RTC não encontrado!");
+
+  pwm.begin();
+  pwm.setOscillatorFrequency(27000000);
+  pwm.setPWMFreq(50);
+  for (int i = 0; i < N; i++) pwm.setPWM(i, 0, SERVO_FECHADO);
+
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  unsigned long t0 = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - t0 < 15000) delay(250);
+  if (WiFi.status() == WL_CONNECTED) sincronizarRelogio();
+
+  if (MODO_TESTE) {                                   // doses de teste relativas à hora atual
+    DateTime d1 = rtc.now() + TimeSpan(0, 0, 2, 0);
+    DateTime d2 = rtc.now() + TimeSpan(0, 0, 4, 0);
+    horarios[0][0] = d1.hour(); horarios[0][1] = d1.minute();
+    horarios[1][0] = d2.hour(); horarios[1][1] = d2.minute();
+    Serial.printf("TESTE: dose 1 as %02d:%02d, dose 2 as %02d:%02d\n", d1.hour(), d1.minute(), d2.hour(), d2.minute());
+  }
+
+  client.setServer(MQTT_SERVER, MQTT_PORT);
+  client.setCallback(callbackMQTT);
+  client.setKeepAlive(30);
+  Serial.println("Pronto. Serial: 'a' = medir atuadores, 's' = medir sensores.");
+}
+
+void loop() {
+  mantemConexoes();
+
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'a') medirAtuadores();
+    else if (c == 's') medirSensores();
+  }
+
+  DateTime agora = rtc.now();
+  uint32_t minutoId = agora.unixtime() / 60;
+
+  for (int i = 0; i < N; i++) {
+    if (estado[i] == AGUARDANDO) {
+      if (agora.hour() == horarios[i][0] && agora.minute() == horarios[i][1] && ultimoDisparo[i] != minutoId) {
+        ultimoDisparo[i] = minutoId;
+        iniciarAlerta(i);
+      }
+    } else {
+      if (doseRetirada(i))                              finalizarAlerta(i, true);
+      else if (millis() - inicioAlerta[i] >= janelaMs) finalizarAlerta(i, false);
+    }
+  }
+
+  atualizaBuzzer();
+  delay(50);
+}
