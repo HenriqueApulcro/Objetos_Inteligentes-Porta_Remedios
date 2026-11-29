@@ -7,8 +7,8 @@ e informa, via **MQTT**, se a dose foi retirada ou perdida. Projeto da disciplin
 **Autores:** Fernando de Assis Ferreira, Henrique Apulcro do Nascimento, Murilo Dextro Comelli
 **Orientador:** Wallace Rodrigues de Santana
 
-> Vídeo de demonstração: `[COLE AQUI O LINK NÃO LISTADO DO YOUTUBE]`
-> Artigo: `[COLE AQUI O LINK/ARQUIVO DO ARTIGO, SE HOUVER]`
+> Vídeo de demonstração: 
+> Artigo: 
 
 ## Como funciona
 
